@@ -8,8 +8,8 @@ const NO_STORE_HEADERS = {
 export async function GET() {
   await connection();
   try {
-    const accounts = await getAccounts();
-    return Response.json({ accounts }, { headers: NO_STORE_HEADERS });
+    const result = await getAccounts();
+    return Response.json(result, { headers: NO_STORE_HEADERS });
   } catch (error) {
     console.error("GET /api/accounts error:", error);
     return Response.json(
@@ -42,8 +42,8 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const accounts = await replaceAccounts(body.accounts);
-    return Response.json({ accounts }, { headers: NO_STORE_HEADERS });
+    const result = await replaceAccounts(body.accounts);
+    return Response.json(result, { headers: NO_STORE_HEADERS });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Gagal memulihkan daftar akun.";

@@ -11,8 +11,8 @@ export async function DELETE(
 ) {
   try {
     const { id } = await ctx.params;
-    const accounts = await deleteAccount(decodeURIComponent(id));
-    return Response.json({ accounts }, { headers: NO_STORE_HEADERS });
+    const result = await deleteAccount(decodeURIComponent(id));
+    return Response.json(result, { headers: NO_STORE_HEADERS });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Gagal menghapus akun dari server.";

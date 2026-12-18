@@ -29,7 +29,7 @@ const DUMMY_IDS = new Set([
 export default function AuthenticatorApp() {
   const [accounts, setAccounts] = useState<AuthenticatorAccount[]>([]);
   const [isLoaded, setIsLoaded] = useState<boolean>(false);
-  const [searchQuery, setSearchQuery] = useState<string>("" );
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [theme, setTheme] = useState<ThemeMode>("dark");
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
 
@@ -43,6 +43,7 @@ export default function AuthenticatorApp() {
   const [detailAccount, setDetailAccount] = useState<AuthenticatorAccount | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hostUrl, setHostUrl] = useState<string>("http://10.10.10.138:3000");
+  const [storageMode, setStorageMode] = useState<"redis" | "file" | "tmp" | null>(null);
 
   const cacheAccountsLocally = useCallback((nextAccounts: AuthenticatorAccount[]) => {
     try {
@@ -60,6 +61,9 @@ export default function AuthenticatorApp() {
       if (!Array.isArray(data?.accounts)) return null;
 
       const serverAccounts: AuthenticatorAccount[] = data.accounts;
+      if (data?.storageMode) {
+        setStorageMode(data.storageMode);
+      }
       setAccounts((prev) => {
         if (JSON.stringify(prev) === JSON.stringify(serverAccounts)) {
           return prev;
@@ -331,12 +335,28 @@ export default function AuthenticatorApp() {
                 Pusat Kode Otentikasi 2FA Siap Digunakan Bersama Rekan Tim
               </div>
               <div className="banner-text-sub">
-                Rekan tim di jaringan Wi-Fi/LAN yang sama dapat membuka{" "}
+                Rekan tim dapat membuka{" "}
                 <code style={{ color: "var(--google-blue-dark)", fontWeight: 700 }}>
                   {hostUrl}
                 </code>{" "}
                 untuk melihat kode OTP verifikasi secara serentak dari laptop/ponsel masing-masing.
               </div>
+              {storageMode === "tmp" && (
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: "8px 12px",
+                    borderRadius: 10,
+                    background: "rgba(245, 158, 11, 0.14)",
+                    border: "1px solid rgba(245, 158, 11, 0.4)",
+                    color: "var(--timer-warning)",
+                    fontSize: "0.78rem",
+                    fontWeight: 600,
+                  }}
+                >
+                  ⚠️ Mode penyimpanan sementara (/tmp) aktif di Vercel. Hubungkan Upstash Redis / Vercel KV di Dashboard Vercel → Storage agar akun baru tersimpan permanen untuk semua perangkat.
+                </div>
+              )}
             </div>
           </div>
 
