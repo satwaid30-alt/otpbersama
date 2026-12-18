@@ -71,6 +71,110 @@ export function generateRandomSecret(length = 16): string {
   return secret;
 }
 
+function rotl(value: number, bits: number): number {
+  return (value << bits) | (value >>> (32 - bits));
+}
+
+function sha1(message: Uint8Array): Uint8Array {
+  const msgLen = message.length;
+  const totalLen = Math.ceil((msgLen + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLen);
+  padded.set(message);
+  padded[msgLen] = 0x80;
+
+  const bitLenHi = Math.floor((msgLen * 8) / 0x100000000);
+  const bitLenLo = (msgLen * 8) >>> 0;
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalLen - 8, bitLenHi, false);
+  view.setUint32(totalLen - 4, bitLenLo, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+
+  const w = new Int32Array(80);
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getInt32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 80; i++) {
+      w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+
+    for (let i = 0; i < 80; i++) {
+      let f = 0;
+      let k = 0;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+
+      const temp = (rotl(a, 5) + f + e + k + w[i]) | 0;
+      e = d;
+      d = c;
+      c = rotl(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) | 0;
+    h1 = (h1 + b) | 0;
+    h2 = (h2 + c) | 0;
+    h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0;
+  }
+
+  const digest = new Uint8Array(20);
+  const digestView = new DataView(digest.buffer);
+  digestView.setInt32(0, h0, false);
+  digestView.setInt32(4, h1, false);
+  digestView.setInt32(8, h2, false);
+  digestView.setInt32(12, h3, false);
+  digestView.setInt32(16, h4, false);
+  return digest;
+}
+
+function hmacSha1Fallback(key: Uint8Array, data: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const normalizedKey = key.length > blockSize ? sha1(key) : key;
+  const ipad = new Uint8Array(blockSize);
+  const opad = new Uint8Array(blockSize);
+
+  for (let i = 0; i < blockSize; i++) {
+    const k = i < normalizedKey.length ? normalizedKey[i] : 0;
+    ipad[i] = k ^ 0x36;
+    opad[i] = k ^ 0x5c;
+  }
+
+  const innerInput = new Uint8Array(blockSize + data.length);
+  innerInput.set(ipad, 0);
+  innerInput.set(data, blockSize);
+  const innerHash = sha1(innerInput);
+
+  const outerInput = new Uint8Array(blockSize + innerHash.length);
+  outerInput.set(opad, 0);
+  outerInput.set(innerHash, blockSize);
+  return sha1(outerInput);
+}
+
 /**
  * Generate 6-digit TOTP code for a given base32 secret and timestamp
  */
@@ -92,22 +196,27 @@ export async function generateTOTP(
     // Prepare 8-byte big-endian buffer for counter
     const buffer = new ArrayBuffer(8);
     const view = new DataView(buffer);
-    view.setUint32(0, 0, false); // High 32 bits (safe for next 50+ years)
-    view.setUint32(4, counter, false); // Low 32 bits
+    view.setUint32(0, Math.floor(counter / 0x100000000), false);
+    view.setUint32(4, counter >>> 0, false);
 
-    // Import key for HMAC-SHA1
-    const cryptoSubtle = window.crypto.subtle;
-    const cryptoKey = await cryptoSubtle.importKey(
-      "raw",
-      keyBytes as unknown as BufferSource,
-      { name: "HMAC", hash: { name: "SHA-1" } },
-      false,
-      ["sign"]
-    );
+    let hmacResult: Uint8Array;
+    const cryptoSubtle =
+      typeof globalThis !== "undefined" ? globalThis.crypto?.subtle : undefined;
 
-    // Compute HMAC
-    const signature = await cryptoSubtle.sign("HMAC", cryptoKey, buffer);
-    const hmacResult = new Uint8Array(signature);
+    if (cryptoSubtle) {
+      const cryptoKey = await cryptoSubtle.importKey(
+        "raw",
+        keyBytes as unknown as BufferSource,
+        { name: "HMAC", hash: { name: "SHA-1" } },
+        false,
+        ["sign"]
+      );
+      const signature = await cryptoSubtle.sign("HMAC", cryptoKey, buffer);
+      hmacResult = new Uint8Array(signature);
+    } else {
+      // Fallback for non-HTTPS LAN access (e.g. http://10.10.10.138:3000) where crypto.subtle is undefined
+      hmacResult = hmacSha1Fallback(keyBytes, new Uint8Array(buffer));
+    }
 
     // Dynamic truncation (RFC 4226)
     const offset = hmacResult[hmacResult.length - 1] & 0x0f;
@@ -156,7 +265,7 @@ export function parseOtpAuthUri(uri: string): {
     const url = new URL(uri);
     if (url.hostname !== "totp") return null;
 
-    let label = decodeURIComponent(url.pathname.replace(/^\//, ""));
+    const label = decodeURIComponent(url.pathname.replace(/^\//, ""));
     let issuer = url.searchParams.get("issuer") || "";
     let account = label;
 

@@ -36,6 +36,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# runtime data (2FA secrets added via web UI)
+/data/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

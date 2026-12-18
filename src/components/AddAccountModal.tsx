@@ -9,7 +9,7 @@ import { soundService } from "../lib/sound";
 interface AddAccountModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onAddAccount: (account: AuthenticatorAccount) => void;
+  onAddAccount: (account: AuthenticatorAccount) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -24,30 +24,30 @@ export function AddAccountModal({
   // Manual form state
   const [issuer, setIssuer] = useState<string>("Dapodik");
   const [account, setAccount] = useState<string>("");
-  const [secret, setSecret] = useState<string>("");
+  const [secret, setSecret] = useState<string>(() => generateRandomSecret(16));
   const [color, setColor] = useState<string>("#0288D1");
   const [previewCode, setPreviewCode] = useState<string>("------");
 
   // URI paste state
   const [uriInput, setUriInput] = useState<string>("");
-
-  // Generate initial random secret when modal opens
-  useEffect(() => {
-    if (isOpen && !secret) {
-      setSecret(generateRandomSecret(16));
-    }
-  }, [isOpen, secret]);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Update live preview code
   useEffect(() => {
+    let active = true;
     if (secret && secret.trim().length >= 8) {
       generateTOTP(secret.trim()).then((code) => {
-        setPreviewCode(code);
+        if (active) {
+          setPreviewCode(code);
+        }
       });
-    } else {
-      setPreviewCode("------");
     }
+    return () => {
+      active = false;
+    };
   }, [secret]);
+
+  const displayedPreviewCode = secret.trim().length >= 8 ? previewCode : "------";
 
   if (!isOpen) return null;
 
@@ -64,8 +64,9 @@ export function AddAccountModal({
     soundService.playTick();
   };
 
-  const handleSubmitManual = (e: React.FormEvent) => {
+  const handleSubmitManual = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const cleanSecret = secret.replace(/[\s-]/g, "").toUpperCase();
     if (!cleanSecret || cleanSecret.length < 8) {
       alert("Masukkan kunci rahasia Base32 yang valid (minimal 8 karakter).");
@@ -87,14 +88,25 @@ export function AddAccountModal({
       createdAt: Date.now(),
     };
 
-    onAddAccount(newAcc);
-    soundService.playCopyChime();
-    onToast(`Akun ${newAcc.issuer} berhasil ditambahkan!`);
-    onClose();
+    try {
+      setIsSubmitting(true);
+      await onAddAccount(newAcc);
+      soundService.playCopyChime();
+      onToast(`Akun ${newAcc.issuer} berhasil disimpan untuk semua perangkat!`);
+      setAccount("");
+      setSecret(generateRandomSecret(16));
+      onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Gagal menyimpan akun.";
+      onToast(msg);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleImportUri = (e: React.FormEvent) => {
+  const handleImportUri = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const parsed = parseOtpAuthUri(uriInput.trim());
     if (!parsed || !parsed.secret) {
       alert("Format URI tidak valid. Format harus: otpauth://totp/... ?secret=...&issuer=...");
@@ -112,10 +124,19 @@ export function AddAccountModal({
       createdAt: Date.now(),
     };
 
-    onAddAccount(newAcc);
-    soundService.playCopyChime();
-    onToast(`Akun ${newAcc.issuer} berhasil diimpor dari URI!`);
-    onClose();
+    try {
+      setIsSubmitting(true);
+      await onAddAccount(newAcc);
+      soundService.playCopyChime();
+      onToast(`Akun ${newAcc.issuer} berhasil diimpor dan disimpan!`);
+      setUriInput("");
+      onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Gagal menyimpan akun.";
+      onToast(msg);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -315,9 +336,9 @@ export function AddAccountModal({
                       letterSpacing: "0.1em",
                     }}
                   >
-                    {previewCode.length === 6
-                      ? `${previewCode.slice(0, 3)} ${previewCode.slice(3, 6)}`
-                      : previewCode}
+                    {displayedPreviewCode.length === 6
+                      ? `${displayedPreviewCode.slice(0, 3)} ${displayedPreviewCode.slice(3, 6)}`
+                      : displayedPreviewCode}
                   </div>
                 </div>
                 <div
@@ -339,11 +360,11 @@ export function AddAccountModal({
             </div>
 
             <div className="modal-footer">
-              <button type="button" className="btn-secondary" onClick={onClose}>
+              <button type="button" className="btn-secondary" onClick={onClose} disabled={isSubmitting}>
                 Batal
               </button>
-              <button type="submit" className="btn-primary">
-                Simpan Akun
+              <button type="submit" className="btn-primary" disabled={isSubmitting}>
+                {isSubmitting ? "Menyimpan..." : "Simpan Akun"}
               </button>
             </div>
           </form>
@@ -370,11 +391,11 @@ export function AddAccountModal({
             </div>
 
             <div className="modal-footer">
-              <button type="button" className="btn-secondary" onClick={onClose}>
+              <button type="button" className="btn-secondary" onClick={onClose} disabled={isSubmitting}>
                 Batal
               </button>
-              <button type="submit" className="btn-primary">
-                Impor Akun
+              <button type="submit" className="btn-primary" disabled={isSubmitting}>
+                {isSubmitting ? "Menyimpan..." : "Impor Akun"}
               </button>
             </div>
           </form>
@@ -421,7 +442,9 @@ export function AddAccountModal({
               type="button"
               className="btn-primary"
               style={{ marginTop: 8 }}
-              onClick={() => {
+              disabled={isSubmitting}
+              onClick={async () => {
+                if (isSubmitting) return;
                 const newAcc: AuthenticatorAccount = {
                   id: "acc-" + Date.now(),
                   issuer: "Akun 2FA (Scan)",
@@ -432,13 +455,21 @@ export function AddAccountModal({
                   color: "#0288D1",
                   createdAt: Date.now(),
                 };
-                onAddAccount(newAcc);
-                soundService.playCopyChime();
-                onToast("Kode QR berhasil dipindai dan akun ditambahkan!");
-                onClose();
+                try {
+                  setIsSubmitting(true);
+                  await onAddAccount(newAcc);
+                  soundService.playCopyChime();
+                  onToast("Kode QR berhasil dipindai dan disimpan!");
+                  onClose();
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : "Gagal menyimpan akun.";
+                  onToast(msg);
+                } finally {
+                  setIsSubmitting(false);
+                }
               }}
             >
-              Simulasi Pindai Berhasil
+              {isSubmitting ? "Menyimpan..." : "Simulasi Pindai Berhasil"}
             </button>
           </div>
         )}

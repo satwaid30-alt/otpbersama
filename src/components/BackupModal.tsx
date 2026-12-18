@@ -9,7 +9,7 @@ interface BackupModalProps {
   isOpen: boolean;
   accounts: AuthenticatorAccount[];
   onClose: () => void;
-  onRestore: (accounts: AuthenticatorAccount[]) => void;
+  onRestore: (accounts: AuthenticatorAccount[]) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -21,6 +21,7 @@ export function BackupModal({
   onToast,
 }: BackupModalProps) {
   const [importJson, setImportJson] = useState<string>("");
+  const [isRestoring, setIsRestoring] = useState<boolean>(false);
 
   if (!isOpen) return null;
 
@@ -37,19 +38,28 @@ export function BackupModal({
     onToast("Cadangan akun berhasil diunduh (JSON)!");
   };
 
-  const handleImportJson = () => {
+  const handleImportJson = async () => {
+    if (isRestoring) return;
     try {
       const parsed = JSON.parse(importJson);
       if (!Array.isArray(parsed)) {
         alert("Format JSON tidak valid: Harus berupa daftar array akun.");
         return;
       }
-      onRestore(parsed);
+      setIsRestoring(true);
+      await onRestore(parsed);
       soundService.playCopyChime();
-      onToast(`Berhasil memulihkan ${parsed.length} akun!`);
+      onToast(`Berhasil memulihkan ${parsed.length} akun ke server!`);
+      setImportJson("");
       onClose();
-    } catch {
-      alert("Gagal membaca JSON. Pastikan format teks JSON benar.");
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        alert("Gagal membaca JSON. Pastikan format teks JSON benar.");
+      } else {
+        alert(err instanceof Error ? err.message : "Gagal memulihkan akun ke server.");
+      }
+    } finally {
+      setIsRestoring(false);
     }
   };
 
@@ -98,8 +108,9 @@ export function BackupModal({
               className="btn-secondary"
               style={{ marginTop: 8, width: "fit-content" }}
               onClick={handleImportJson}
+              disabled={isRestoring}
             >
-              📤 Pulihkan Akun dari JSON
+              {isRestoring ? "Memulihkan..." : "📤 Pulihkan Akun dari JSON"}
             </button>
           </div>
         </div>

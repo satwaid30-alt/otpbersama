@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { AuthenticatorAccount, ThemeMode } from "../lib/types";
 import { DEFAULT_ACCOUNTS } from "../lib/defaultAccounts";
 import { AppHeader } from "../components/Header";
@@ -11,8 +11,10 @@ import { BackupModal } from "../components/BackupModal";
 import { Toast } from "../components/Toast";
 import { soundService } from "../lib/sound";
 
-const STORAGE_KEY = "google_auth_accounts_v2"; // Clean version key without dummy data
+const STORAGE_KEY = "google_auth_accounts_v2"; // Local fallback cache
+const MIGRATED_KEY = "google_auth_server_migrated_v1";
 const THEME_KEY = "google_auth_theme_v1";
+const SYNC_INTERVAL_MS = 5000;
 
 // List of dummy IDs to cleanse
 const DUMMY_IDS = new Set([
@@ -42,54 +44,152 @@ export default function AuthenticatorApp() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hostUrl, setHostUrl] = useState<string>("http://10.10.10.138:3000");
 
-  // Load saved accounts & theme, and purge any old dummy data
-  useEffect(() => {
+  const cacheAccountsLocally = useCallback((nextAccounts: AuthenticatorAccount[]) => {
     try {
-      if (typeof window !== "undefined") {
-        const origin = window.location.origin;
-        setHostUrl(origin.includes("localhost") ? "http://10.10.10.138:3000" : origin);
-      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextAccounts));
+    } catch {
+      // Ignore quota errors
+    }
+  }, []);
 
-      // Check current v2 storage or migrate from v1 by stripping dummy accounts
-      let rawData = localStorage.getItem(STORAGE_KEY);
-      if (!rawData) {
-        rawData = localStorage.getItem("google_auth_accounts_v1");
-      }
+  const syncFromServer = useCallback(async (): Promise<AuthenticatorAccount[] | null> => {
+    try {
+      const res = await fetch("/api/accounts", { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!Array.isArray(data?.accounts)) return null;
 
-      if (rawData) {
-        const parsed: AuthenticatorAccount[] = JSON.parse(rawData);
-        // Clean out any old dummy data
-        const cleanAccounts = parsed.filter((a) => !DUMMY_IDS.has(a.id));
+      const serverAccounts: AuthenticatorAccount[] = data.accounts;
+      setAccounts((prev) => {
+        if (JSON.stringify(prev) === JSON.stringify(serverAccounts)) {
+          return prev;
+        }
+        return serverAccounts;
+      });
+      cacheAccountsLocally(serverAccounts);
+      return serverAccounts;
+    } catch {
+      return null;
+    }
+  }, [cacheAccountsLocally]);
 
-        // Ensure the real Dapodik account is always present
-        const hasDapodik = cleanAccounts.some(
-          (a) =>
-            a.secret === "MY2DMNBRHAZWKLJWGFSDSLJUGFQWILJYMI2TELJQGQ3DMOLCMUZTQOJZMI" ||
-            a.account === "stafgetekajabar@gmail.com"
-        );
+  // Load saved accounts from server (with one-time localStorage migration) & theme
+  useEffect(() => {
+    let active = true;
 
-        if (!hasDapodik) {
-          cleanAccounts.unshift(DEFAULT_ACCOUNTS[0]);
+    const init = async () => {
+      try {
+        if (typeof window !== "undefined") {
+          const origin = window.location.origin;
+          setHostUrl(origin.includes("localhost") ? "http://10.10.10.138:3000" : origin);
         }
 
-        setAccounts(cleanAccounts);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(cleanAccounts));
-        // Remove old dummy key
-        localStorage.removeItem("google_auth_accounts_v1");
-      } else {
-        setAccounts(DEFAULT_ACCOUNTS);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_ACCOUNTS));
-      }
+        const savedTheme = localStorage.getItem(THEME_KEY) as ThemeMode;
+        if (savedTheme && active) {
+          setTheme(savedTheme);
+        }
 
-      const savedTheme = localStorage.getItem(THEME_KEY) as ThemeMode;
-      if (savedTheme) {
-        setTheme(savedTheme);
+        let serverAccounts = await syncFromServer();
+
+        if (serverAccounts && !localStorage.getItem(MIGRATED_KEY)) {
+          const rawLocal =
+            localStorage.getItem(STORAGE_KEY) ||
+            localStorage.getItem("google_auth_accounts_v1");
+
+          if (rawLocal) {
+            try {
+              const parsedLocal: AuthenticatorAccount[] = JSON.parse(rawLocal);
+              const extras = parsedLocal.filter(
+                (localAcc) =>
+                  !DUMMY_IDS.has(localAcc.id) &&
+                  !serverAccounts!.some(
+                    (srvAcc) =>
+                      srvAcc.id === localAcc.id ||
+                      (srvAcc.secret === localAcc.secret &&
+                        srvAcc.account.toLowerCase() === localAcc.account.toLowerCase())
+                  )
+              );
+
+              for (const extra of extras) {
+                const postRes = await fetch("/api/accounts", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(extra),
+                });
+                if (postRes.ok) {
+                  const postData = await postRes.json();
+                  if (Array.isArray(postData?.accounts)) {
+                    serverAccounts = postData.accounts;
+                  }
+                }
+              }
+
+              if (active && serverAccounts) {
+                setAccounts(serverAccounts);
+                cacheAccountsLocally(serverAccounts);
+              }
+            } catch {
+              // Ignore malformed legacy localStorage
+            }
+          }
+
+          localStorage.setItem(MIGRATED_KEY, "1");
+          localStorage.removeItem("google_auth_accounts_v1");
+        }
+
+        if (!serverAccounts && active) {
+          // Offline/fallback read from localStorage
+          const rawData =
+            localStorage.getItem(STORAGE_KEY) ||
+            localStorage.getItem("google_auth_accounts_v1");
+          if (rawData) {
+            const parsed: AuthenticatorAccount[] = JSON.parse(rawData);
+            const cleanAccounts = parsed.filter((a) => !DUMMY_IDS.has(a.id));
+            setAccounts(cleanAccounts.length > 0 ? cleanAccounts : DEFAULT_ACCOUNTS);
+          } else {
+            setAccounts(DEFAULT_ACCOUNTS);
+          }
+        }
+      } catch {
+        if (active) {
+          setAccounts(DEFAULT_ACCOUNTS);
+        }
+      } finally {
+        if (active) {
+          setIsLoaded(true);
+        }
       }
-    } catch {
-      setAccounts(DEFAULT_ACCOUNTS);
-    }
-    setIsLoaded(true);
-  }, []);
+    };
+
+    init();
+    return () => {
+      active = false;
+    };
+  }, [cacheAccountsLocally, syncFromServer]);
+
+  // Periodically sync accounts from server so other devices stay up-to-date
+  useEffect(() => {
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        syncFromServer();
+      }
+    };
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        syncFromServer();
+      }
+    }, SYNC_INTERVAL_MS);
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [syncFromServer]);
 
   // Sync theme attribute to <html> tag
   useEffect(() => {
@@ -101,16 +201,6 @@ export default function AuthenticatorApp() {
   useEffect(() => {
     soundService.enabled = soundEnabled;
   }, [soundEnabled]);
-
-  // Persist accounts to localStorage
-  const saveAccounts = (newAccounts: AuthenticatorAccount[]) => {
-    setAccounts(newAccounts);
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(newAccounts));
-    } catch {
-      // Ignore quota errors
-    }
-  };
 
   // High precision clock updater for 30s TOTP countdown
   useEffect(() => {
@@ -144,21 +234,60 @@ export default function AuthenticatorApp() {
     }, 2800);
   };
 
-  const handleAddAccount = (newAcc: AuthenticatorAccount) => {
-    const updated = [newAcc, ...accounts];
-    saveAccounts(updated);
-  };
-
-  const handleDeleteAccount = (id: string, name: string) => {
-    if (confirm(`Hapus akun 2FA "${name}"?`)) {
-      const updated = accounts.filter((a) => a.id !== id);
-      saveAccounts(updated);
-      showToast(`Akun "${name}" dihapus.`);
+  const handleAddAccount = async (newAcc: AuthenticatorAccount) => {
+    const res = await fetch("/api/accounts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newAcc),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || "Gagal menyimpan akun ke server.");
+    }
+    if (Array.isArray(data?.accounts)) {
+      setAccounts(data.accounts);
+      cacheAccountsLocally(data.accounts);
     }
   };
 
-  const handleRestoreAccounts = (restored: AuthenticatorAccount[]) => {
-    saveAccounts(restored);
+  const handleDeleteAccount = async (id: string, name: string) => {
+    if (!confirm(`Hapus akun 2FA "${name}" untuk semua perangkat?`)) {
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data?.error || "Gagal menghapus akun dari server.");
+        return;
+      }
+      if (Array.isArray(data?.accounts)) {
+        setAccounts(data.accounts);
+        cacheAccountsLocally(data.accounts);
+      }
+      showToast(`Akun "${name}" dihapus.`);
+    } catch {
+      showToast("Gagal terhubung ke server untuk menghapus akun.");
+    }
+  };
+
+  const handleRestoreAccounts = async (restored: AuthenticatorAccount[]) => {
+    const res = await fetch("/api/accounts", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ accounts: restored }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || "Gagal memulihkan daftar akun ke server.");
+    }
+    if (Array.isArray(data?.accounts)) {
+      setAccounts(data.accounts);
+      cacheAccountsLocally(data.accounts);
+    }
   };
 
   const handleToggleTheme = () => {
@@ -257,12 +386,14 @@ export default function AuthenticatorApp() {
       </main>
 
       {/* Add Account Modal */}
-      <AddAccountModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
-        onAddAccount={handleAddAccount}
-        onToast={showToast}
-      />
+      {isAddModalOpen && (
+        <AddAccountModal
+          isOpen={isAddModalOpen}
+          onClose={() => setIsAddModalOpen(false)}
+          onAddAccount={handleAddAccount}
+          onToast={showToast}
+        />
+      )}
 
       {/* Secret & QR Code Detail Modal */}
       <SecretDetailModal
